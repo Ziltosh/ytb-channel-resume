@@ -99,22 +99,30 @@ def download(
 
     console.print(f"[dim]Chaîne: {channel_name}[/]")
 
+    # Récupérer les vidéos existantes pour filtrage
+    existing = {p.stem for p in output.glob("*.json")} if skip_existing else set()
+
     with Progress(
         SpinnerColumn(),
         TextColumn("[progress.description]{task.description}"),
         console=console,
     ) as progress:
         task = progress.add_task("Récupération de la liste des vidéos...", total=None)
-        videos = extractor.get_all_videos(limit=limit)
+        # Récupérer toutes les vidéos, le limit s'appliquera après filtrage
+        videos = extractor.get_all_videos(limit=None)
         progress.update(task, completed=True)
 
     console.print(f"[green]✓[/] {len(videos)} vidéos trouvées")
 
     # Filtrer les vidéos déjà traitées
     if skip_existing:
-        existing = {p.stem for p in output.glob("*.json")}
         videos = [v for v in videos if v.video_id not in existing]
         console.print(f"[dim]{len(existing)} vidéos déjà traitées, {len(videos)} restantes[/]")
+
+    # Appliquer la limite après filtrage des existantes
+    if limit and len(videos) > limit:
+        videos = videos[:limit]
+        console.print(f"[dim]Limité à {limit} vidéos[/]")
 
     if not videos:
         console.print("[yellow]Aucune nouvelle vidéo à traiter.[/]")
