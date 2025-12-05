@@ -216,6 +216,174 @@ def download(
         console.print(f"  • [yellow]ASR local utilisé (rate limiting YouTube)[/]")
     console.print(f"  • Chaîne: {channel_dir}")
 
+    return channel_dir, success  # Retourner pour réutilisation par sync
+
+
+@app.command()
+def sync(
+    channel_url: Annotated[str, typer.Argument(help="URL de la chaîne YouTube")],
+    languages: Annotated[str, typer.Option("--lang", "-l", help="Langues préférées (séparées par des virgules)")] = "fr,en",
+    limit: Annotated[Optional[int], typer.Option("--limit", "-n", help="Nombre maximum de vidéos")] = None,
+    skip_existing: Annotated[bool, typer.Option("--skip-existing/--force", help="Ignorer les vidéos déjà traitées")] = True,
+    fallback: Annotated[bool, typer.Option("--fallback/--no-fallback", help="Transcrire localement si pas de sous-titres YouTube")] = False,
+    whisper_model: Annotated[str, typer.Option("--whisper-model", help="Modèle Whisper: tiny, base, small, medium, large")] = "base",
+    use_mlx: Annotated[bool, typer.Option("--mlx/--no-mlx", help="Utiliser MLX (GPU Metal) si disponible")] = True,
+    engine: Annotated[str, typer.Option("--engine", "-e", help="Moteur ASR: auto, parakeet, whisper")] = "auto",
+    cookies: Annotated[Optional[str], typer.Option("--cookies", "-k", help="Navigateur pour cookies: chrome, firefox, safari, edge")] = None,
+    sleep: Annotated[float, typer.Option("--sleep", "-s", help="Délai entre requêtes en secondes (évite rate limiting)")] = 2.0,
+    chunk_size: Annotated[int, typer.Option("--chunk-size", help="Taille des chunks en caractères")] = 1500,
+    embedding_model: Annotated[str, typer.Option("--embedding-model", help="Modèle d'embedding")] = "all-MiniLM-L6-v2",
+):
+    """
+    Télécharge et indexe les transcriptions d'une chaîne YouTube (download + index).
+
+    C'est un raccourci pour exécuter download puis index en une seule commande.
+
+    Exemples:
+        ytb-resume sync "https://www.youtube.com/@channelname"
+        ytb-resume sync "https://www.youtube.com/@channelname" --limit 10
+        ytb-resume sync "https://www.youtube.com/@channelname" --fallback
+    """
+    from .youtube.channel import ChannelExtractor
+    from .youtube.transcript import TranscriptExtractor, Transcript
+    from .indexing.chunker import TranscriptChunker
+    from .indexing.embedder import TranscriptEmbedder
+    from .indexing.vectorstore import VectorStore
+
+    lang_list = [l.strip() for l in languages.split(",")]
+
+    # === PHASE 1: DOWNLOAD ===
+    console.print(f"\n[bold blue]═══ PHASE 1: Téléchargement ═══[/]")
+
+    extractor = ChannelExtractor(channel_url, language=lang_list[0])
+    channel_info = extractor.get_channel_info()
+    channel_name = channel_info["channel_name"]
+
+    channel_dir = get_channel_dir(channel_name)
+    output = channel_dir / "transcripts"
+    output.mkdir(parents=True, exist_ok=True)
+
+    console.print(f"[dim]Chaîne: {channel_name}[/]")
+
+    existing = {p.stem for p in output.glob("*.json")} if skip_existing else set()
+
+    with Progress(
+        SpinnerColumn(),
+        TextColumn("[progress.description]{task.description}"),
+        console=console,
+    ) as progress:
+        task = progress.add_task("Récupération de la liste des vidéos...", total=None)
+        videos = extractor.get_all_videos(limit=None)
+        progress.update(task, completed=True)
+
+    console.print(f"[green]✓[/] {len(videos)} vidéos trouvées")
+
+    if skip_existing:
+        videos = [v for v in videos if v.video_id not in existing]
+        console.print(f"[dim]{len(existing)} vidéos déjà traitées, {len(videos)} restantes[/]")
+
+    if limit and len(videos) > limit:
+        videos = videos[:limit]
+        console.print(f"[dim]Limité à {limit} vidéos[/]")
+
+    download_success = 0
+
+    if videos:
+        transcript_extractor = TranscriptExtractor(
+            preferred_languages=lang_list,
+            use_whisper_fallback=fallback,
+            whisper_model=whisper_model,
+            use_mlx=use_mlx,
+            transcription_engine=engine,
+            cookies_from_browser=cookies,
+            sleep_interval=sleep,
+        )
+
+        if cookies:
+            console.print(f"[dim]Cookies: {cookies} | Délai: {sleep}s entre requêtes[/]")
+        else:
+            console.print(f"[dim]Délai: {sleep}s entre requêtes[/]")
+
+        with Progress(
+            SpinnerColumn(),
+            TextColumn("[progress.description]{task.description}"),
+            BarColumn(),
+            TaskProgressColumn(),
+            console=console,
+        ) as progress:
+            task = progress.add_task("Extraction des transcriptions...", total=len(videos))
+
+            for video in videos:
+                progress.update(task, description=f"[cyan]{video.title[:50]}...[/]")
+
+                try:
+                    transcript = transcript_extractor.extract(video)
+                    if transcript:
+                        transcript.save(output)
+                        download_success += 1
+                except Exception:
+                    pass
+
+                progress.advance(task)
+
+        console.print(f"[green]✓[/] {download_success} transcriptions téléchargées")
+    else:
+        console.print("[yellow]Aucune nouvelle vidéo à télécharger.[/]")
+
+    # === PHASE 2: INDEX ===
+    console.print(f"\n[bold blue]═══ PHASE 2: Indexation ═══[/]")
+
+    transcripts_path = channel_dir / "transcripts"
+    db = channel_dir / "chromadb"
+
+    transcript_files = list(transcripts_path.glob("*.json"))
+
+    if not transcript_files:
+        console.print("[yellow]Aucune transcription à indexer.[/]")
+        return
+
+    console.print(f"[dim]Indexation de {len(transcript_files)} transcriptions...[/]")
+
+    chunker = TranscriptChunker(max_chars=chunk_size)
+    embedder = TranscriptEmbedder(model_name=embedding_model)
+    vectorstore = VectorStore(persist_directory=db)
+
+    total_chunks = 0
+
+    with Progress(
+        SpinnerColumn(),
+        TextColumn("[progress.description]{task.description}"),
+        BarColumn(),
+        TaskProgressColumn(),
+        console=console,
+    ) as progress:
+        task = progress.add_task("Indexation...", total=len(transcript_files))
+
+        for filepath in transcript_files:
+            progress.update(task, description=f"[cyan]{filepath.stem}[/]")
+
+            try:
+                transcript = Transcript.load(filepath)
+                chunks = chunker.chunk_transcript(transcript)
+
+                if chunks:
+                    embeddings = embedder.embed_chunks(chunks, show_progress=False)
+                    vectorstore.add_chunks(chunks, embeddings)
+                    total_chunks += len(chunks)
+            except Exception:
+                pass
+
+            progress.advance(task)
+
+    console.print(f"[green]✓[/] {total_chunks} chunks indexés")
+
+    # === RÉSUMÉ ===
+    console.print(f"\n[bold green]═══ Synchronisation terminée ═══[/]")
+    console.print(f"  • Chaîne: {channel_name}")
+    console.print(f"  • {download_success} nouvelles transcriptions")
+    console.print(f"  • {total_chunks} chunks dans l'index")
+    console.print(f"  • Prêt pour les requêtes: ytb-resume query \"...\" -c {channel_dir.name}")
+
 
 @app.command(name="channels")
 def list_channels_cmd():
