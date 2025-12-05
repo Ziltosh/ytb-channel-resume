@@ -64,19 +64,31 @@ def download(
     languages: Annotated[str, typer.Option("--lang", "-l", help="Langues préférées (séparées par des virgules)")] = "fr,en",
     limit: Annotated[Optional[int], typer.Option("--limit", "-n", help="Nombre maximum de vidéos")] = None,
     skip_existing: Annotated[bool, typer.Option("--skip-existing/--force", help="Ignorer les vidéos déjà traitées")] = True,
-    whisper: Annotated[bool, typer.Option("--whisper/--no-whisper", help="Utiliser Whisper si pas de sous-titres")] = False,
+    fallback: Annotated[bool, typer.Option("--fallback/--no-fallback", help="Transcrire localement si pas de sous-titres YouTube")] = False,
     whisper_model: Annotated[str, typer.Option("--whisper-model", help="Modèle Whisper: tiny, base, small, medium, large")] = "base",
-    use_mlx: Annotated[bool, typer.Option("--mlx/--no-mlx", help="Utiliser MLX-Whisper (GPU Metal) si disponible")] = True,
+    use_mlx: Annotated[bool, typer.Option("--mlx/--no-mlx", help="Utiliser MLX (GPU Metal) si disponible")] = True,
+    engine: Annotated[str, typer.Option("--engine", "-e", help="Moteur ASR: auto, parakeet, whisper")] = "auto",
+    cookies: Annotated[Optional[str], typer.Option("--cookies", "-k", help="Navigateur pour cookies: chrome, firefox, safari, edge")] = None,
+    sleep: Annotated[float, typer.Option("--sleep", "-s", help="Délai entre requêtes en secondes (évite rate limiting)")] = 2.0,
 ):
     """
     Télécharge les transcriptions d'une chaîne YouTube.
 
     Les données sont stockées dans data/channels/<nom-chaine>/
 
+    Pour éviter le rate limiting YouTube, utilisez --cookies pour vous authentifier
+    via les cookies de votre navigateur (recommandé: --cookies chrome).
+
+    Moteurs ASR (si --fallback activé):
+      - auto: Parakeet si disponible, sinon Whisper (défaut)
+      - parakeet: Ultra-rapide, 25 langues européennes (~1s/h audio)
+      - whisper: Plus lent mais 99+ langues
+
     Exemples:
         ytb-resume download "https://www.youtube.com/@channelname"
+        ytb-resume download "https://www.youtube.com/@channelname" --cookies chrome
         ytb-resume download "https://www.youtube.com/@channelname" --limit 10
-        ytb-resume download "https://www.youtube.com/@channelname" --whisper  # Fallback Whisper
+        ytb-resume download "https://www.youtube.com/@channelname" --fallback
     """
     from .youtube.channel import ChannelExtractor
     from .youtube.transcript import TranscriptExtractor
@@ -131,18 +143,31 @@ def download(
     # Extraire les transcriptions
     transcript_extractor = TranscriptExtractor(
         preferred_languages=lang_list,
-        use_whisper_fallback=whisper,
+        use_whisper_fallback=fallback,
         whisper_model=whisper_model,
         use_mlx=use_mlx,
+        transcription_engine=engine,
+        cookies_from_browser=cookies,
+        sleep_interval=sleep,
     )
 
-    if whisper:
-        # Vérifier si MLX est disponible
-        mlx_status = "MLX GPU" if transcript_extractor._is_mlx_available() and use_mlx else "CPU"
-        console.print(f"[dim]Whisper fallback activé (modèle: {whisper_model}, backend: {mlx_status})[/]")
+    if cookies:
+        console.print(f"[dim]Cookies: {cookies} | Délai: {sleep}s entre requêtes[/]")
+    else:
+        console.print(f"[dim]Délai: {sleep}s entre requêtes (utilisez --cookies chrome pour éviter le rate limiting)[/]")
+
+    if fallback:
+        # Afficher le moteur ASR qui sera utilisé
+        if engine == "parakeet" or (engine == "auto" and transcript_extractor._is_parakeet_available()):
+            console.print("[dim]ASR fallback activé (moteur: [bold]Parakeet[/] - ultra-rapide)[/]")
+        elif transcript_extractor._is_mlx_available() and use_mlx:
+            console.print(f"[dim]ASR fallback activé (moteur: Whisper MLX GPU, modèle: {whisper_model})[/]")
+        else:
+            console.print(f"[dim]ASR fallback activé (moteur: Whisper CPU, modèle: {whisper_model})[/]")
 
     success = 0
     failed = 0
+    asr_fallback_used = False
 
     with Progress(
         SpinnerColumn(),
@@ -156,8 +181,23 @@ def download(
         for video in videos:
             progress.update(task, description=f"[cyan]{video.title[:50]}...[/]")
 
+            # Détecter si on passe en mode ASR fallback
+            was_rate_limited = transcript_extractor._rate_limited
+
             try:
                 transcript = transcript_extractor.extract(video)
+
+                # Notifier si on vient de basculer en ASR
+                if transcript_extractor._rate_limited and not was_rate_limited:
+                    asr_fallback_used = True
+                    progress.console.print("\n[yellow]⚠ YouTube rate limiting détecté - basculement vers ASR local[/]")
+                    if transcript_extractor._is_parakeet_available():
+                        progress.console.print("[dim]  Moteur: Parakeet (ultra-rapide)[/]")
+                    elif transcript_extractor._is_mlx_available() and use_mlx:
+                        progress.console.print(f"[dim]  Moteur: Whisper MLX GPU (modèle: {whisper_model})[/]")
+                    else:
+                        progress.console.print(f"[dim]  Moteur: Whisper CPU (modèle: {whisper_model})[/]")
+
                 if transcript:
                     transcript.save(output)
                     success += 1
@@ -172,6 +212,8 @@ def download(
     console.print(f"\n[bold green]✓ Terminé![/]")
     console.print(f"  • {success} transcriptions extraites")
     console.print(f"  • {failed} échecs")
+    if asr_fallback_used:
+        console.print(f"  • [yellow]ASR local utilisé (rate limiting YouTube)[/]")
     console.print(f"  • Chaîne: {channel_dir}")
 
 
